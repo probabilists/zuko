@@ -25,6 +25,7 @@ from torch.distributions import (
     Categorical,
     Distribution,
     Independent,
+    Laplace,
     Normal,
     Transform,
     Uniform,
@@ -461,6 +462,9 @@ class Truncated(Distribution):
 
         self.base = base
         self.uniform = Uniform(base.cdf(lower), base.cdf(upper))
+        kwargs = dict(dtype=self.uniform.low.dtype, device=self.uniform.low.device)
+        self.lower = torch.as_tensor(lower, **kwargs)
+        self.upper = torch.as_tensor(upper, **kwargs)
 
     def __repr__(self) -> str:
         return f"{self.__class__.__name__}({self.base})"
@@ -473,6 +477,8 @@ class Truncated(Distribution):
         new = self._get_checked_instance(Truncated, new)
         new.base = self.base.expand(batch_shape)
         new.uniform = self.uniform.expand(batch_shape)
+        new.lower = self.lower.expand(batch_shape)
+        new.upper = self.upper.expand(batch_shape)
 
         Distribution.__init__(new, validate_args=False)
 
@@ -482,10 +488,27 @@ class Truncated(Distribution):
         return self.uniform.cdf(self.base.cdf(x))
 
     def log_prob(self, x: Tensor) -> Tensor:
-        return self.uniform.log_prob(self.base.cdf(x)) + self.base.log_prob(x)
+        # Distinct values near a bound can have the same floating-point CDF.
+        log_p = self.base.log_prob(x) - (self.uniform.high - self.uniform.low).log()
+        return torch.where((self.lower <= x) & (x < self.upper), log_p, -torch.inf)
 
     def rsample(self, shape: Size = ()) -> Tensor:
-        return self.base.icdf((1 - 2e-6) * self.uniform.rsample(shape) + 1e-6)
+        p = self.uniform.rsample(shape)
+
+        info = torch.finfo(p.dtype)
+        floor = 0.0 if isinstance(self.base, Uniform) else info.tiny
+
+        # Normal and Laplace lose small probabilities when centering around 1/2.
+        if isinstance(self.base, Normal | Laplace):
+            floor = info.eps / 4
+
+        p = p.clamp(min=floor, max=1 - info.eps / 2)
+
+        # The inverse CDF itself can round to the exclusive upper bound.
+        with torch.no_grad():
+            upper = torch.nextafter(self.upper, self.lower)
+
+        return self.base.icdf(p).clamp(min=self.lower, max=upper)
 
 
 class Sort(Distribution):

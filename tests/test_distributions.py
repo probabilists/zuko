@@ -8,6 +8,63 @@ from torch.distributions import *
 from zuko.distributions import *
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_truncated_narrow_intervals(dtype: torch.dtype) -> None:
+    low = torch.tensor([0.0, 1e-9, 0.5, 1 - 1e-7], dtype=dtype)
+    high = torch.tensor([1e-7, 2e-9, 1.0, 1.0], dtype=dtype)
+    high[2] = torch.nextafter(low[2], high[2])
+    base = Uniform(low.new_tensor(0.0), low.new_tensor(1.0))
+    d = Truncated(base, low, high)
+    x = d.rsample((256,))
+
+    assert ((low <= x) & (x < high)).all()
+    assert d.log_prob(x).isfinite().all()
+
+
+def test_truncated_interior_probabilities(monkeypatch: pytest.MonkeyPatch) -> None:
+    low = torch.tensor(1e-9, requires_grad=True)
+    high = torch.tensor(1e-7, requires_grad=True)
+    d = Truncated(Uniform(0.0, 1.0), low, high)
+    p = d.uniform.low + (d.uniform.high - d.uniform.low) / 8
+    monkeypatch.setattr(d.uniform, "rsample", lambda shape: p)
+
+    x = d.rsample()
+    assert x == p
+    grad_low, grad_high = torch.autograd.grad(x, (low, high))
+    assert grad_low == 0.875
+    assert grad_high == 0.125
+
+
+@pytest.mark.parametrize("base", [Normal, Laplace])
+def test_truncated_endpoints(base: type[Distribution], monkeypatch: pytest.MonkeyPatch) -> None:
+    d = Truncated(base(0.0, 1.0))
+    eps = torch.finfo(d.uniform.low.dtype).eps
+    p = torch.tensor([0.0, eps / 16, 0.5, 1.0])
+    monkeypatch.setattr(d.uniform, "rsample", lambda shape: p)
+
+    assert d.rsample((4,)).isfinite().all()
+
+
+def test_truncated_rounded_inverse(monkeypatch: pytest.MonkeyPatch) -> None:
+    low = torch.tensor(2.0, dtype=torch.float32)
+    high = torch.nextafter(low, low + 1)
+    d = Truncated(Uniform(low, low + 1), low, high).expand((3,))
+    p = torch.nextafter(d.uniform.high, d.uniform.low)
+    monkeypatch.setattr(d.uniform, "rsample", lambda shape: p)
+
+    assert (d.rsample() == low).all()
+
+
+def test_truncated_log_prob_near_upper_bound() -> None:
+    low = torch.tensor(-5.0, dtype=torch.float32)
+    high = torch.tensor(-4.0, dtype=torch.float32)
+    d = Truncated(Normal(low.new_tensor(0.0), 1.0), low, high)
+    x = torch.nextafter(high, low)
+
+    assert d.log_prob(x).isfinite()
+    assert d.log_prob(high).isneginf()
+
+
 @pytest.mark.parametrize("batch_shape", [(), (3,), (2, 3)])
 def test_distributions(batch_shape: tuple[int, ...]) -> None:
     ds = [
